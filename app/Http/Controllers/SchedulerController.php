@@ -306,7 +306,7 @@ class SchedulerController extends Controller
         ]);
     }
 
-    public function importExcel(Request $request)
+public function importExcel(Request $request)
     {
         $request->validate([
             'excel_file' => 'required|file|mimes:xlsx|max:10240',
@@ -320,54 +320,93 @@ class SchedulerController extends Controller
         }
 
         DB::transaction(function () use ($xlsx) {
-            $catalogRows = $xlsx->rows(1);
-            foreach ($catalogRows as $rowIndex => $row) {
-                if ($rowIndex === 0) continue;
+            $now = now();
 
+            $coursesToUpsert = [];
+            foreach ($xlsx->rows(1) as $rowIndex => $row) {
+                if ($rowIndex === 0) continue;
                 $code = trim($row[0] ?? '');
                 $name = trim($row[1] ?? '');
-
                 if ($code !== '') {
-                    Course::updateOrCreate(
-                        ['course_code' => $code],
-                        ['course_name' => $name !== '' ? $name : $code]
-                    );
+                    $coursesToUpsert[$code] = [
+                        'course_code' => $code,
+                        'course_name' => $name !== '' ? $name : $code,
+                        'created_at'  => $now,
+                        'updated_at'  => $now,
+                    ];
                 }
             }
 
-            $courseMap = Course::pluck('id', 'course_code')->toArray();
+            $studentsToUpsert = [];
+            $studentCourseCodes = [];
 
-            $enrollmentRows = $xlsx->rows(0);
-            foreach ($enrollmentRows as $rowIndex => $row) {
+            foreach ($xlsx->rows(0) as $rowIndex => $row) {
                 if ($rowIndex === 0) continue;
-
                 $studentNumber = trim($row[0] ?? '');
                 $studentName   = trim($row[1] ?? 'Student ' . $rowIndex);
-
                 if ($studentNumber === '') continue;
 
-                $student = Student::updateOrCreate(
-                    ['student_number' => $studentNumber],
-                    ['name' => $studentName]
-                );
+                $studentsToUpsert[$studentNumber] = [
+                    'student_number' => $studentNumber,
+                    'name'           => $studentName,
+                    'created_at'     => $now,
+                    'updated_at'     => $now,
+                ];
 
-                $courseIds = [];
+                $codes = [];
                 for ($col = 6; $col <= 14; $col++) {
                     $code = trim($row[$col] ?? '');
                     if ($code === '') continue;
 
-                    if (!isset($courseMap[$code])) {
-                        $newCourse = Course::create([
+                    $codes[] = $code;
+                    if (!isset($coursesToUpsert[$code])) {
+                        $coursesToUpsert[$code] = [
                             'course_code' => $code,
                             'course_name' => $code,
-                        ]);
-                        $courseMap[$code] = $newCourse->id;
+                            'created_at'  => $now,
+                            'updated_at'  => $now,
+                        ];
                     }
-
-                    $courseIds[] = $courseMap[$code];
                 }
+                $studentCourseCodes[$studentNumber] = array_unique($codes);
+            }
 
-                $student->courses()->sync(array_unique($courseIds));
+            if (!empty($coursesToUpsert)) {
+                Course::upsert(array_values($coursesToUpsert), ['course_code'], ['course_name', 'updated_at']);
+            }
+            if (!empty($studentsToUpsert)) {
+                Student::upsert(array_values($studentsToUpsert), ['student_number'], ['name', 'updated_at']);
+            }
+
+            $courseMap  = Course::pluck('id', 'course_code')->toArray();
+            $studentMap = Student::whereIn('student_number', array_keys($studentsToUpsert))
+                ->pluck('id', 'student_number')
+                ->toArray();
+
+            $targetStudentIds = array_values($studentMap);
+            if (!empty($targetStudentIds)) {
+                DB::table('course_student')->whereIn('student_id', $targetStudentIds)->delete();
+            }
+
+            $pivotRows = [];
+            foreach ($studentCourseCodes as $studentNum => $codes) {
+                $sId = $studentMap[$studentNum] ?? null;
+                if (!$sId) continue;
+
+                foreach ($codes as $code) {
+                    if (isset($courseMap[$code])) {
+                        $pivotRows[] = [
+                            'student_id' => $sId,
+                            'course_id'  => $courseMap[$code],
+                            'created_at' => $now,
+                            'updated_at' => $now,
+                        ];
+                    }
+                }
+            }
+
+            foreach (array_chunk($pivotRows, 500) as $chunk) {
+                DB::table('course_student')->insert($chunk);
             }
         });
 
