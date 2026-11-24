@@ -283,9 +283,15 @@ class SchedulerController extends Controller
 
         $html = view('scheduler.pdf', compact('courses', 'meta'))->render();
 
+        $tempDir = storage_path('app/mpdf');
+        if (!is_dir($tempDir)) {
+            mkdir($tempDir, 0775, true);
+        }
+
         $mpdf = new Mpdf([
             'mode'             => 'utf-8',
             'format'           => 'A4',
+            'tempDir'          => $tempDir,
             'margin_top'       => 38,
             'margin_bottom'    => 15,
             'margin_left'      => 12,
@@ -306,7 +312,7 @@ class SchedulerController extends Controller
         ]);
     }
 
-public function importExcel(Request $request)
+    public function importExcel(Request $request)
     {
         $request->validate([
             'excel_file' => 'required|file|mimes:xlsx|max:10240',
