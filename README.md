@@ -1,58 +1,70 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# IU Exam Scheduler
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+A Laravel web app that builds a **conflict-free final exam timetable** for hundreds of students, using **Welsh-Powell graph coloring**.
 
-## About Laravel
+> Built to solve a real problem at the Islamic University of Madinah: arranging exams by hand is slow, and one overlooked clash means a student has two exams at the same time.
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+![Dashboard screenshot](docs/screenshots/dashboard.png)
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+## How it works
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+The timetable is modeled as a graph coloring problem:
 
-## Learning Laravel
+- Each **course** is a vertex.
+- Two courses are connected by an **edge** if at least one student is registered in both.
+- **Welsh-Powell** colors the vertices (highest degree first), so connected courses never share a color.
+- Each **color** is an exam slot (a date and a daily session), which guarantees **zero student conflicts** by construction.
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework.
+Welsh-Powell is a heuristic. It produces an efficient timetable with few time slots, but it does not guarantee the absolute minimum.
 
-In addition, [Laracasts](https://laracasts.com) contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+## Features
 
-You can also watch bite-sized lessons with real-world projects on [Laravel Learn](https://laravel.com/learn), where you will be guided through building a Laravel application from scratch while learning PHP fundamentals.
+- **Automatic clash-free scheduling** across Hijri dates and daily sessions
+- **Bulk Excel import** of a multi-sheet `.xlsx` (course catalog and student registrations), saved with bulk upsert
+- **Flexible sorting** by exam date or by conflict degree
+- **Bilingual PDF export**, ready to print
+- **Interactive dashboard** with quick search, a chart of exams per day, and light/dark mode
 
-## Agentic Development
+## Results on the sample data
 
-Laravel's predictable structure and conventions make it ideal for AI coding agents like Claude Code, Cursor, and GitHub Copilot. Install [Laravel Boost](https://laravel.com/docs/ai) to supercharge your AI workflow:
+| Courses | Students | Student conflicts |
+|---------|----------|-------------------|
+| 83      | 700      | 0                 |
+
+The course catalog comes from real courses. Student registrations are **synthetic dummy data**, so no real student information is included in this repository.
+
+## Tech stack
+
+Laravel (PHP) · PostgreSQL · JavaScript (Vite) · Docker
+
+## Getting started
 
 ```bash
-composer require laravel/boost --dev
+git clone https://github.com/mhilmits/iu-exam-scheduler.git
+cd iu-exam-scheduler
 
-php artisan boost:install
+composer install
+npm install
+
+cp .env.example .env
+php artisan key:generate
+# set your PostgreSQL credentials in .env (DB_*)
+
+php artisan migrate
+npm run dev        # or: npm run build
+php artisan serve
 ```
 
-Boost provides your agent 15+ tools and skills that help agents build Laravel applications while following best practices.
+Then open `http://localhost:8000`, import your Excel file, and generate the schedule.
 
-## Contributing
+<!-- TODO (Hilmi): check these steps against your project, and add the exact Excel sheet names and column headers the importer expects. -->
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+## Screenshots
 
-## Code of Conduct
+| Schedule | PDF export |
+|----------|------------|
+| ![Schedule](docs/screenshots/schedule.png) | ![PDF](docs/screenshots/pdf.png) |
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+## Author
 
-## Security Vulnerabilities
-
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
-
-## License
-
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+**Muhammad Hilmi Tri Syahputra** · [LinkedIn](https://www.linkedin.com/in/muhammadhilmitrisyahputra/) · [GitHub](https://github.com/mhilmits)
