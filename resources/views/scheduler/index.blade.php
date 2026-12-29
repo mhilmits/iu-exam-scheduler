@@ -40,6 +40,9 @@
             }
         }
     </script>
+    <!-- Cloudflare Web Analytics -->
+    <script type='module' src='https://static.cloudflareinsights.com/beacon.min.js'
+        data-cf-beacon='{"token": "2e8501fbfcf745fe85d3434b239f2eee"}'></script><!-- End Cloudflare Web Analytics -->
 </head>
 
 <body class="bg-[#F6F8F7] dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 antialiased transition-colors duration-200">
