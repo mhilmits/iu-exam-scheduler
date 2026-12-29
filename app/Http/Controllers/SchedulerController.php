@@ -3,17 +3,12 @@
 namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
-use App\Models\Course;
-use App\Models\Student;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Pagination\LengthAwarePaginator;
 use Shuchkin\SimpleXLSX;
 use Mpdf\Mpdf;
 
 class SchedulerController extends Controller
 {
-    /**
-     * Automatically compute today's Hijri date (YYYY-MM-DD) in Makkah/Madinah timezone.
-     */
     private function getCurrentHijriDate(): string
     {
         if (class_exists(\IntlDateFormatter::class)) {
@@ -44,9 +39,6 @@ class SchedulerController extends Controller
         return sprintf('%04d-%02d-%02d', $y, $m, $d);
     }
 
-    /**
-     * Automatically compute the current Academic Year (e.g., 2026/2027).
-     */
     private function getCurrentAcademicYear(): string
     {
         $year = (int)date('Y');
@@ -54,10 +46,6 @@ class SchedulerController extends Controller
         return $month >= 8 ? "{$year}/" . ($year + 1) : ($year - 1) . "/{$year}";
     }
 
-    /**
-     * Sort courses either chronologically by Hijri Exam Date ('date')
-     * or by Welsh-Powell Conflict Degree descending ('degree').
-     */
     private function sortCourses($courses, string $sortBy = 'date')
     {
         if ($sortBy === 'degree') {
@@ -89,17 +77,71 @@ class SchedulerController extends Controller
         })->values();
     }
 
+    private function hydrateUserData(array $data): array
+    {
+        $rawCourses = $data['courses'] ?? [];
+        $rawStudents = $data['students'] ?? [];
+
+        // Count enrolled students per course code
+        $enrollmentCounts = [];
+        foreach ($rawStudents as $st) {
+            foreach ($st['course_codes'] ?? [] as $code) {
+                $enrollmentCounts[$code] = ($enrollmentCounts[$code] ?? 0) + 1;
+            }
+        }
+
+        $coursesByCode = [];
+        $courses = collect();
+        foreach ($rawCourses as $idx => $c) {
+            $code = $c['course_code'] ?? '';
+            $obj = (object)[
+                'id'             => $c['id'] ?? ($idx + 1),
+                'course_code'    => $code,
+                'course_name'    => $c['course_name'] ?? $code,
+                'degree'         => (int)($c['degree'] ?? 0),
+                'color_slot'     => $c['color_slot'] ?? null,
+                'exam_date'      => $c['exam_date'] ?? null,
+                'period'         => $c['period'] ?? null,
+                'session_desc'   => $c['session_desc'] ?? null,
+                'students_count' => $enrollmentCounts[$code] ?? 0,
+            ];
+            $courses->push($obj);
+            $coursesByCode[$code] = $obj;
+        }
+
+        $courses = $courses->sortBy('course_code')->values();
+
+        $students = collect();
+        foreach ($rawStudents as $idx => $st) {
+            $enrolledObjs = collect();
+            foreach ($st['course_codes'] ?? [] as $code) {
+                if (isset($coursesByCode[$code])) {
+                    $enrolledObjs->push($coursesByCode[$code]);
+                }
+            }
+
+            $students->push((object)[
+                'id'             => $st['id'] ?? ($idx + 1),
+                'student_number' => $st['student_number'] ?? '',
+                'name'           => $st['name'] ?? '',
+                'course_codes'   => $st['course_codes'] ?? [],
+                'courses'        => $enrolledObjs,
+            ]);
+        }
+
+        $students = $students->sortBy('student_number')->values();
+
+        return [$courses, $students];
+    }
+
     public function index(Request $request)
     {
         $sortBy = $request->input('sort', 'date') === 'degree' ? 'degree' : 'date';
 
-        $catalogCourses = Course::withCount('students')
-            ->orderBy('course_code')
-            ->get();
+        $data = $this->loadUserData();
+        [$catalogCourses, $allStudents] = $this->hydrateUserData($data);
 
-        $rawScheduled = Course::withCount('students')
-            ->whereNotNull('exam_date')
-            ->get();
+        $rawScheduled = $catalogCourses->filter(fn($c) => !empty($c->exam_date))->values();
         $scheduledCourses = $this->sortCourses($rawScheduled, $sortBy);
 
         $chronoCourses = $this->sortCourses($rawScheduled, 'date');
@@ -114,19 +156,30 @@ class SchedulerController extends Controller
             ])
             ->values();
 
-        $students = Student::with('courses')
-            ->orderBy('student_number')
-            ->paginate(25)
-            ->withQueryString();
+        $perPage = 25;
+        $currentPage = LengthAwarePaginator::resolveCurrentPage();
+        $currentItems = $allStudents->slice(($currentPage - 1) * $perPage, $perPage)->values();
 
-        $totalStudents = Student::count();
-        $totalColorsUsed = Course::whereNotNull('color_slot')
-            ->distinct('color_slot')
-            ->count('color_slot');
+        $students = new LengthAwarePaginator(
+            $currentItems,
+            $allStudents->count(),
+            $perPage,
+            $currentPage,
+            [
+                'path'  => $request->url(),
+                'query' => $request->query(),
+            ]
+        );
+
+        $totalStudents = $allStudents->count();
+        $totalColorsUsed = $catalogCourses
+            ->pluck('color_slot')
+            ->filter(fn($v) => $v !== null)
+            ->unique()
+            ->count();
 
         $clashCount = 0;
         if ($totalColorsUsed > 0) {
-            $allStudents = Student::with('courses:id,color_slot')->get();
             foreach ($allStudents as $st) {
                 $slots = $st->courses->pluck('color_slot')
                     ->filter(fn($v) => $v !== null)
@@ -174,24 +227,26 @@ class SchedulerController extends Controller
         }
 
         $sessions = array_values($request->input('sessions'));
+        $data = $this->loadUserData();
 
-        $courses = Course::all();
-        if ($courses->isEmpty()) {
+        if (empty($data['courses'])) {
             return back()->with('error', 'Please import courses and students first.');
         }
 
         $conflicts = [];
-        foreach ($courses as $course) {
-            $conflicts[$course->id] = [];
+        foreach ($data['courses'] as $course) {
+            $conflicts[$course['course_code']] = [];
         }
 
-        $students = Student::with('courses:id')->get();
-        foreach ($students as $student) {
-            $enrolledIds = $student->courses->pluck('id')->toArray();
+        foreach ($data['students'] as $student) {
+            $enrolledCodes = array_values(array_filter(
+                $student['course_codes'] ?? [],
+                fn($code) => isset($conflicts[$code])
+            ));
 
-            foreach ($enrolledIds as $courseA) {
-                foreach ($enrolledIds as $courseB) {
-                    if ($courseA !== $courseB && !in_array($courseB, $conflicts[$courseA])) {
+            foreach ($enrolledCodes as $courseA) {
+                foreach ($enrolledCodes as $courseB) {
+                    if ($courseA !== $courseB && !in_array($courseB, $conflicts[$courseA], true)) {
                         $conflicts[$courseA][] = $courseB;
                     }
                 }
@@ -199,26 +254,26 @@ class SchedulerController extends Controller
         }
 
         $degreeCount = [];
-        foreach ($conflicts as $courseId => $enemyCourses) {
-            $degreeCount[$courseId] = count($enemyCourses);
+        foreach ($conflicts as $courseCode => $enemyCourses) {
+            $degreeCount[$courseCode] = count($enemyCourses);
         }
         arsort($degreeCount);
 
         $courseColor = [];
-        foreach ($degreeCount as $courseId => $degree) {
+        foreach ($degreeCount as $courseCode => $degree) {
             $takenColors = [];
-            foreach ($conflicts[$courseId] as $enemyId) {
-                if (isset($courseColor[$enemyId])) {
-                    $takenColors[] = $courseColor[$enemyId];
+            foreach ($conflicts[$courseCode] as $enemyCode) {
+                if (isset($courseColor[$enemyCode])) {
+                    $takenColors[] = $courseColor[$enemyCode];
                 }
             }
 
             $chosenColor = 0;
-            while (in_array($chosenColor, $takenColors)) {
+            while (in_array($chosenColor, $takenColors, true)) {
                 $chosenColor++;
             }
 
-            $courseColor[$courseId] = $chosenColor;
+            $courseColor[$courseCode] = $chosenColor;
         }
 
         $chromaticNumber = count(array_unique($courseColor));
@@ -226,45 +281,49 @@ class SchedulerController extends Controller
         $totalAvailableSlots = count($hijriDays) * $sessionsPerDay;
 
         if ($chromaticNumber > $totalAvailableSlots) {
-            Course::query()->update([
-                'degree'       => 0,
-                'color_slot'   => null,
-                'exam_date'    => null,
-                'period'       => null,
-                'session_desc' => null,
-            ]);
+            foreach ($data['courses'] as &$course) {
+                $course['degree']       = 0;
+                $course['color_slot']   = null;
+                $course['exam_date']    = null;
+                $course['period']       = null;
+                $course['session_desc'] = null;
+            }
+            unset($course);
+            $this->saveUserData($data);
 
             return back()
                 ->withInput()
                 ->with('error', "Not enough exam slots: graph requires {$chromaticNumber} slots (χ(G) = {$chromaticNumber}), but only {$totalAvailableSlots} slots are configured.");
         }
 
-        DB::transaction(function () use ($courses, $degreeCount, $courseColor, $hijriDays, $sessions, $sessionsPerDay) {
-            foreach ($courses as $course) {
-                $color = $courseColor[$course->id];
-                $dayIndex = intdiv($color, $sessionsPerDay);
-                $sessionIndex = $color % $sessionsPerDay;
+        foreach ($data['courses'] as &$course) {
+            $code = $course['course_code'];
+            $color = $courseColor[$code];
+            $dayIndex = intdiv($color, $sessionsPerDay);
+            $sessionIndex = $color % $sessionsPerDay;
 
-                $course->update([
-                    'degree'       => $degreeCount[$course->id],
-                    'color_slot'   => $color,
-                    'exam_date'    => $hijriDays[$dayIndex],
-                    'period'       => $sessions[$sessionIndex]['period'],
-                    'session_desc' => $sessions[$sessionIndex]['desc'],
-                ]);
-            }
-        });
+            $course['degree']       = $degreeCount[$code];
+            $course['color_slot']   = $color;
+            $course['exam_date']    = $hijriDays[$dayIndex];
+            $course['period']       = $sessions[$sessionIndex]['period'];
+            $course['session_desc'] = $sessions[$sessionIndex]['desc'];
+        }
+        unset($course);
 
-        return back()->with('success', "Timetable generated: {$courses->count()} courses scheduled across {$chromaticNumber} conflict-free slots (χ(G) = {$chromaticNumber}).");
+        $this->saveUserData($data);
+        $count = count($data['courses']);
+
+        return back()->with('success', "Timetable generated: {$count} courses scheduled across {$chromaticNumber} conflict-free slots (χ(G) = {$chromaticNumber}).");
     }
 
     public function exportPdf(Request $request)
     {
         $sortBy = $request->input('sort', 'date') === 'degree' ? 'degree' : 'date';
 
-        $rawCourses = Course::withCount('students')
-            ->whereNotNull('exam_date')
-            ->get();
+        $data = $this->loadUserData();
+        [$catalogCourses] = $this->hydrateUserData($data);
+
+        $rawCourses = $catalogCourses->filter(fn($c) => !empty($c->exam_date))->values();
 
         if ($rawCourses->isEmpty()) {
             return back()->with('error', 'Generate the timetable first before exporting to PDF.');
@@ -325,22 +384,28 @@ class SchedulerController extends Controller
             return back()->with('error', 'Failed to read Excel file: ' . SimpleXLSX::parseError());
         }
 
-        // 1. Collect all courses from Sheet 2 (Course_Catalog)
         $courses = [];
+        $nextCourseId = 1;
         foreach ($xlsx->rows(1) as $rowIndex => $row) {
             if ($rowIndex === 0) continue;
             $code = trim($row[0] ?? '');
             $name = trim($row[1] ?? '');
             if ($code !== '') {
                 $courses[$code] = [
-                    'course_code' => $code,
-                    'course_name' => $name !== '' ? $name : $code,
+                    'id'           => $nextCourseId++,
+                    'course_code'  => $code,
+                    'course_name'  => $name !== '' ? $name : $code,
+                    'degree'       => 0,
+                    'color_slot'   => null,
+                    'exam_date'    => null,
+                    'period'       => null,
+                    'session_desc' => null,
                 ];
             }
         }
 
-        // 2. Collect all students & their enrolled course codes from Sheet 1
         $students = [];
+        $nextStudentId = 1;
         foreach ($xlsx->rows(0) as $rowIndex => $row) {
             if ($rowIndex === 0) continue;
             $studentNumber = trim($row[0] ?? '');
@@ -354,27 +419,32 @@ class SchedulerController extends Controller
 
                 $codes[] = $code;
 
-                // Add missing course if it wasn't on Sheet 2
                 if (!isset($courses[$code])) {
                     $courses[$code] = [
-                        'course_code' => $code,
-                        'course_name' => $code,
+                        'id'           => $nextCourseId++,
+                        'course_code'  => $code,
+                        'course_name'  => $code,
+                        'degree'       => 0,
+                        'color_slot'   => null,
+                        'exam_date'    => null,
+                        'period'       => null,
+                        'session_desc' => null,
                     ];
                 }
             }
 
             $students[] = [
+                'id'             => $nextStudentId++,
                 'student_number' => $studentNumber,
                 'name'           => $studentName,
                 'course_codes'   => array_values(array_unique($codes)),
             ];
         }
 
-        // 3. Save everything to this visitor's isolated session JSON file
         $this->saveUserData([
             'courses'  => array_values($courses),
             'students' => $students,
-            'schedule' => [], // Reset previous schedule on new upload
+            'schedule' => [],
         ]);
 
         return back()->with('success', 'Excel workbook imported successfully.');
@@ -382,9 +452,10 @@ class SchedulerController extends Controller
 
     public function clearAll()
     {
-        DB::table('course_student')->delete();
-        Student::query()->delete();
-        Course::query()->delete();
+        $path = $this->getUserDataPath();
+        if (file_exists($path)) {
+            unlink($path);
+        }
 
         return back()->with('success', 'All courses and student records have been cleared.');
     }
