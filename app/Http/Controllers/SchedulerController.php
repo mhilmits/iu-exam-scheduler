@@ -325,96 +325,57 @@ class SchedulerController extends Controller
             return back()->with('error', 'Failed to read Excel file: ' . SimpleXLSX::parseError());
         }
 
-        DB::transaction(function () use ($xlsx) {
-            $now = now();
+        // 1. Collect all courses from Sheet 2 (Course_Catalog)
+        $courses = [];
+        foreach ($xlsx->rows(1) as $rowIndex => $row) {
+            if ($rowIndex === 0) continue;
+            $code = trim($row[0] ?? '');
+            $name = trim($row[1] ?? '');
+            if ($code !== '') {
+                $courses[$code] = [
+                    'course_code' => $code,
+                    'course_name' => $name !== '' ? $name : $code,
+                ];
+            }
+        }
 
-            $coursesToUpsert = [];
-            foreach ($xlsx->rows(1) as $rowIndex => $row) {
-                if ($rowIndex === 0) continue;
-                $code = trim($row[0] ?? '');
-                $name = trim($row[1] ?? '');
-                if ($code !== '') {
-                    $coursesToUpsert[$code] = [
+        // 2. Collect all students & their enrolled course codes from Sheet 1
+        $students = [];
+        foreach ($xlsx->rows(0) as $rowIndex => $row) {
+            if ($rowIndex === 0) continue;
+            $studentNumber = trim($row[0] ?? '');
+            $studentName   = trim($row[1] ?? 'Student ' . $rowIndex);
+            if ($studentNumber === '') continue;
+
+            $codes = [];
+            for ($col = 6; $col <= 14; $col++) {
+                $code = trim($row[$col] ?? '');
+                if ($code === '') continue;
+
+                $codes[] = $code;
+
+                // Add missing course if it wasn't on Sheet 2
+                if (!isset($courses[$code])) {
+                    $courses[$code] = [
                         'course_code' => $code,
-                        'course_name' => $name !== '' ? $name : $code,
-                        'created_at'  => $now,
-                        'updated_at'  => $now,
+                        'course_name' => $code,
                     ];
                 }
             }
 
-            $studentsToUpsert = [];
-            $studentCourseCodes = [];
+            $students[] = [
+                'student_number' => $studentNumber,
+                'name'           => $studentName,
+                'course_codes'   => array_values(array_unique($codes)),
+            ];
+        }
 
-            foreach ($xlsx->rows(0) as $rowIndex => $row) {
-                if ($rowIndex === 0) continue;
-                $studentNumber = trim($row[0] ?? '');
-                $studentName   = trim($row[1] ?? 'Student ' . $rowIndex);
-                if ($studentNumber === '') continue;
-
-                $studentsToUpsert[$studentNumber] = [
-                    'student_number' => $studentNumber,
-                    'name'           => $studentName,
-                    'created_at'     => $now,
-                    'updated_at'     => $now,
-                ];
-
-                $codes = [];
-                for ($col = 6; $col <= 14; $col++) {
-                    $code = trim($row[$col] ?? '');
-                    if ($code === '') continue;
-
-                    $codes[] = $code;
-                    if (!isset($coursesToUpsert[$code])) {
-                        $coursesToUpsert[$code] = [
-                            'course_code' => $code,
-                            'course_name' => $code,
-                            'created_at'  => $now,
-                            'updated_at'  => $now,
-                        ];
-                    }
-                }
-                $studentCourseCodes[$studentNumber] = array_unique($codes);
-            }
-
-            if (!empty($coursesToUpsert)) {
-                Course::upsert(array_values($coursesToUpsert), ['course_code'], ['course_name', 'updated_at']);
-            }
-            if (!empty($studentsToUpsert)) {
-                Student::upsert(array_values($studentsToUpsert), ['student_number'], ['name', 'updated_at']);
-            }
-
-            $courseMap  = Course::pluck('id', 'course_code')->toArray();
-            $studentMap = Student::whereIn('student_number', array_keys($studentsToUpsert))
-                ->pluck('id', 'student_number')
-                ->toArray();
-
-            $targetStudentIds = array_values($studentMap);
-            if (!empty($targetStudentIds)) {
-                DB::table('course_student')->whereIn('student_id', $targetStudentIds)->delete();
-            }
-
-            $pivotRows = [];
-            foreach ($studentCourseCodes as $studentNum => $codes) {
-                $sId = $studentMap[$studentNum] ?? null;
-                if (!$sId) continue;
-
-                foreach ($codes as $code) {
-                    if (isset($courseMap[$code])) {
-                        $pivotRows[] = [
-                            'student_id' => $sId,
-                            'course_id'  => $courseMap[$code],
-                            'created_at' => $now,
-                            'updated_at' => $now,
-                        ];
-                    }
-                }
-            }
-
-            foreach (array_chunk($pivotRows, 500) as $chunk) {
-                DB::table('course_student')->insert($chunk);
-            }
-        });
+        // 3. Save everything to this visitor's isolated session JSON file
+        $this->saveUserData([
+            'courses'  => array_values($courses),
+            'students' => $students,
+            'schedule' => [], // Reset previous schedule on new upload
+        ]);
 
         return back()->with('success', 'Excel workbook imported successfully.');
     }
@@ -426,5 +387,28 @@ class SchedulerController extends Controller
         Course::query()->delete();
 
         return back()->with('success', 'All courses and student records have been cleared.');
+    }
+
+    private function getUserDataPath(): string
+    {
+        $dir = storage_path('app/sessions/' . session()->getId());
+        if (!is_dir($dir)) {
+            mkdir($dir, 0775, true);
+        }
+        return $dir . '/exam_data.json';
+    }
+
+    private function loadUserData(): array
+    {
+        $path = $this->getUserDataPath();
+        if (!file_exists($path)) {
+            return ['courses' => [], 'students' => [], 'schedule' => []];
+        }
+        return json_decode(file_get_contents($path), true) ?? ['courses' => [], 'students' => [], 'schedule' => []];
+    }
+
+    private function saveUserData(array $data): void
+    {
+        file_put_contents($this->getUserDataPath(), json_encode($data));
     }
 }

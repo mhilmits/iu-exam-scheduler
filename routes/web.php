@@ -21,3 +21,11 @@ Route::delete('/students/{student}', [StudentController::class, 'destroy'])->nam
 
 Route::post('/generate-schedule', [SchedulerController::class, 'generateSchedule'])->name('scheduler.generate');
 Route::get('/export-pdf', [SchedulerController::class, 'exportPdf'])->name('scheduler.pdf');
+
+Route::get('/download-dummy-excel', function () {
+    $path = public_path('samples/dummy_exam_data.xlsx');
+    if (!file_exists($path)) {
+        abort(404, 'Sample file not found.');
+    }
+    return response()->download($path, 'ExamFlow_Dummy_Data.xlsx');
+})->name('sample.download');
